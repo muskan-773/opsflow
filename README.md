@@ -4,6 +4,7 @@ OpsFlow is an internal operations management platform designed to create, assign
 
 **Author:** Muskan Kumari — Galgotias University  
 **Repository:** [github.com/muskan-773/opsflow](https://github.com/muskan-773/opsflow)  
+**CI:** [![CI](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml)
 
 ---
 
@@ -92,6 +93,11 @@ docker compose up --build
 - API documentation (Swagger): `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
 
+> The credentials baked into `docker-compose.yml` (database password, JWT
+> secret) are local development placeholders only — never production secrets.
+  Real secrets belong in environment variables provided by your deployment
+  platform.
+
 ---
 
 ## Local Development Setup (Without Docker)
@@ -159,9 +165,93 @@ The login screen includes quick-fill buttons for testing different role permissi
 
 ---
 
+## API Surface (selected)
+
+Interactive documentation: `http://localhost:8000/docs` (Swagger UI).
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/auth/login` | JWT login → `{access_token, user}` |
+| GET | `/auth/me` | Current user + team memberships |
+| GET | `/items?status=&priority=&assignee_id=&q=&page=&size=` | Server-side search, filter, pagination |
+| POST | `/items` | Create (supports optional `Idempotency-Key` header) |
+| GET | `/items/{id}` | Detail incl. comments + activity history |
+| PATCH | `/items/{id}` | Edit (sends `version` → `409` on stale writes) |
+| POST | `/items/{id}/claim` | Atomic claim (→ `409` if already taken) |
+| POST | `/items/{id}/assign` | Assign / reassign (Lead or Admin only) |
+| POST | `/items/{id}/transition` | Workflow move (→ `409` invalid, `403` unauthorized) |
+| POST | `/items/{id}/comments` | Add comment |
+| GET | `/items/{id}/activity` | Paginated append-only history |
+| GET | `/dashboard` | Stats + "needs attention" lists |
+
+## Proving the Hard Parts (copy-paste)
+
+Login and capture a token:
+
+```bash
+curl -s -X POST localhost:8000/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"member.ops@opsflow.demo","password":"member123"}'
+```
+
+Create an item (note the `Idempotency-Key`; send the exact same request twice and
+you get the same item id back, never a duplicate):
+
+```bash
+curl -s -X POST localhost:8000/items \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: demo-key-1' \
+  -d '{"title":"Verify idempotency","type":"incident","priority":"high","team_id":1}'
+```
+
+Race two claims on the same unassigned item — exactly one request returns
+`200`, the other `409 Conflict`:
+
+```bash
+curl -s -X POST localhost:8000/items/$ID/claim -H "Authorization: Bearer $TOKEN_A" &
+curl -s -X POST localhost:8000/items/$ID/claim -H "Authorization: Bearer $TOKEN_B" &
+wait
+```
+
+Try an invalid workflow jump (`open -> closed`) and observe the rejection:
+
+```bash
+curl -s -X POST localhost:8000/items/$ID/transition \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"target_status":"closed"}'   # → 409: transition not allowed
+```
+
+## Project Structure
+
+```
+opsflow/
+├── backend/
+│   ├── app/
+│   │   ├── main.py            # FastAPI app, CORS, startup
+│   │   ├── config.py          # Settings from environment / .env
+│   │   ├── database.py        # Engine, session, per-request transaction
+│   │   ├── models.py          # SQLAlchemy models + indexes
+│   │   ├── schemas.py         # Pydantic request/response schemas
+│   │   ├── auth.py            # JWT + bcrypt
+│   │   ├── permissions.py     # Single team/role authorization module
+│   │   ├── activity.py        # Append-only audit writer
+│   │   ├── idempotency.py     # Key store / replay
+│   │   ├── routes/            # auth, work_items, dashboard
+│   │   └── services/          # work_items, dashboard, outbox (business logic)
+│   ├── tests/                 # 9 pytest suites (46 tests)
+│   ├── worker.py              # Outbox background worker
+│   ├── seed.py                # Teams, demo users, sample items
+│   ├── requirements.txt · Dockerfile · pytest.ini
+├── frontend/
+│   └── src/                   # api client, auth context, components, pages
+├── docker-compose.yml · .env.example
+└── docs/DESIGN.md              # Data model + API design notes
+```
+
+---
+
 ## Running the Automated Test Suite
 
-All tests run against an isolated `opsflow_test` database. Each test executes inside a database transaction that rolls back upon completion, guaranteeing complete test isolation without slow database teardowns:
+All tests run against an isolated `opsflow_test` database. Each test executes inside a database transaction that rolls back upon completion, guaranteeing complete test isolation without slow database teardowns. The full suite is **46 tests across 9 files**, and the same command runs automatically in CI on every push (badge at the top of this README):
 
 ```bash
 cd backend
