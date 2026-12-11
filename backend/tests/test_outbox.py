@@ -19,7 +19,7 @@ from app.services.outbox import (
 )
 
 
-def test_claim_enqueues_outbox_job_in_same_transaction(client, member_token, db_session):
+def test_claim_enqueues_outbox_job_in_same_transaction(client, member_token, db_session, seeded):
     # Create item
     res = client.post(
         "/items",
@@ -27,7 +27,7 @@ def test_claim_enqueues_outbox_job_in_same_transaction(client, member_token, db_
             "title": "Incident: DB connection pool exhausted",
             "type": "incident",
             "priority": "critical",
-            "team_id": 1,
+            "team_id": seeded["ops_team"].id,
         },
         headers={"Authorization": f"Bearer {member_token}"},
     )

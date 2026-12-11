@@ -129,3 +129,21 @@ def login(client, email, password):
 
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
+
+
+# ── Fixtures used by the outbox tests ────────────────────────────────────────
+@pytest.fixture(scope="function")
+def db_session(db: Session) -> Session:
+    """Alias of the rolled-back test session.
+
+    It is the SAME session the ``client`` fixture injects via the get_db
+    override, so a test can POST through the API and then read the outbox
+    rows that request wrote — all inside the one rolled-back transaction.
+    """
+    return db
+
+
+@pytest.fixture(scope="function")
+def member_token(client) -> str:
+    """JWT for the seeded member user (Operations team)."""
+    return login(client, "member@test.local", "member123")
