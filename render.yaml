@@ -1,0 +1,40 @@
+# Render blueprint for OpsFlow (Neon-hosted PostgreSQL is external).
+#
+# Applying this blueprint creates the API web service and the outbox
+# background worker. Secrets (DATABASE_URL, JWT_SECRET) are marked sync:false
+# so their values live only in the Render dashboard and are never committed.
+services:
+  - type: web
+    name: opsflow-api
+    runtime: docker
+    dockerfilePath: backend/Dockerfile
+    dockerContext: backend
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # Neon connection string (postgresql+psycopg://...)
+      - key: JWT_SECRET
+        sync: false          # long random string; never commit
+      - key: FRONTEND_ORIGIN
+        value: https://opsflow-nine-steel.vercel.app
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "480"
+      - key: ALLOW_DEMO_BOOTSTRAP
+        value: "false"       # flip to "true" only while seeding, then back
+      - key: WEB_CONCURRENCY
+        value: "1"
+
+  - type: worker
+    name: opsflow-worker
+    runtime: docker
+    dockerfilePath: backend/Dockerfile.worker
+    dockerContext: backend
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # same Neon connection string as the API
+      - key: JWT_SECRET
+        sync: false
