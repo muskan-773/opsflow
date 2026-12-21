@@ -18,6 +18,10 @@ class Settings(BaseSettings):
 
     frontend_origin: str = "http://localhost:5173"
 
+    # Master switch for POST /bootstrap-demo. Off by default; set to "true"
+    # temporarily (Render env var) to seed demo accounts over HTTP, then unset.
+    allow_demo_bootstrap: bool = False
+
     def pg_url_for_tests(self) -> str:
         return self.test_database_url
 

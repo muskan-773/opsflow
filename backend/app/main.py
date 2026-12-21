@@ -5,12 +5,13 @@ Run with:
 """
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
-from .database import init_db
+from .database import init_db, get_db
 from .routes import auth, work_items, dashboard
+from .services.seed_data import run_seed
 
 app = FastAPI(
     title="OpsFlow — Operations Under Pressure",
@@ -67,3 +68,22 @@ def root():
 @app.get("/health", tags=["health"])
 def health():
     return {"status": "ok", "service": "opsflow-api"}
+
+
+@app.post("/bootstrap-demo", tags=["admin"])
+def bootstrap_demo(db=Depends(get_db)):
+    """Idempotent demo-data seeding for production, behind an env switch.
+
+    Enabled only when ALLOW_DEMO_BOOTSTRAP=true is set on the service
+    (Render). The seeding itself is non-destructive: creates missing teams/
+    users/memberships, repairs demo password hashes that fail to verify, and
+    never deletes or overwrites unrelated data. Runs inside the request
+    transaction, so it commits atomically via get_db.
+    """
+    if not settings.allow_demo_bootstrap:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo bootstrap is disabled. Set ALLOW_DEMO_BOOTSTRAP=true to use it.",
+        )
+    summary = run_seed(db)  # commits with the request transaction
+    return {"status": "seeded", "summary": summary}
