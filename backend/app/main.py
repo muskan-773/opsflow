@@ -26,6 +26,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin, "http://localhost:3000"],
+    # Any *.vercel.app deployment (main app or preview) may call the API.
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -51,6 +53,15 @@ def on_startup():
             last_err = exc
             time.sleep(2)
     raise RuntimeError(f"Could not initialize database: {last_err}")
+
+
+@app.get("/", tags=["health"])
+def root():
+    return {
+        "service": "opsflow-api",
+        "docs": "/docs",
+        "health": "/health",
+    }
 
 
 @app.get("/health", tags=["health"])
