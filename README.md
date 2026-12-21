@@ -1,224 +1,231 @@
 # OpsFlow — Operations Under Pressure
 
-OpsFlow is an internal operations management platform designed to create, assign, track, approve, and resolve high-stakes operational work items across teams. It was built for the Newtonite Software Engineering Challenge with a focus on concurrency correctness, server-enforced role authorization, transactional event logging, and reliable asynchronous processing.
+[![CI](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml)
 
+**Live app:** https://opsflow-nine-steel.vercel.app  
+**Live API:** https://opsflow-api-g631.onrender.com (`/docs` for Swagger UI, `/health` for health)  
 **Author:** Muskan Kumari — Galgotias University  
-**Repository:** [github.com/muskan-773/opsflow](https://github.com/muskan-773/opsflow)  
-**CI:** [![CI](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml/badge.svg)](https://github.com/muskan-773/opsflow/actions/workflows/ci.yml)
+**Repository:** https://github.com/muskan-773/opsflow
+
+OpsFlow is an internal operations management system. Teams create operational
+work items (incidents, customer issues, payments, compliance checks, tasks),
+assign them, and move them through a strictly controlled workflow:
+`Open → In Progress → Awaiting Approval → Resolved → Closed`, where only a team
+Lead or Admin can approve.
+
+The build focuses on **correctness under pressure** rather than feature count:
+atomic task claiming, optimistic locking, idempotent creates, server-enforced
+role-based access, an append-only activity trail written in the same database
+transaction as every change, and a transactional outbox worker for reliable
+background notifications.
+
+> **Free-tier note:** the API (Render) and database (Neon) sleep when idle,
+> so the first request after a pause can take ~30–60 seconds to wake up.
+
+<!-- SCREENSHOT: dashboard — uncomment after adding docs/img/dashboard.png
+![Dashboard](docs/img/dashboard.png)
+-->
 
 ---
 
-## What It Does
-
-OpsFlow manages operational tasks across teams (incidents, customer escalations, payment discrepancies, compliance reviews) through a strictly controlled state machine:
-`Open -> In Progress -> Awaiting Approval -> Resolved -> Closed`.
-
-The backend enforces tenant and role-based permissions on every mutation, writes an append-only activity trail in the same transaction as the change, handles race conditions with atomic conditional SQL and optimistic locking, and dispatches background notifications through a transactional outbox worker.
-
----
-
-## Architecture Overview
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Browser["Frontend Client"]
-        UI["React 18 + Vite SPA"]
+    subgraph Browser["Frontend (React 18 + Vite)"]
+        UI["Login · Dashboard · Work Items · Detail"]
     end
 
-    subgraph ReverseProxy["Routing & Static Assets"]
-        Proxy["Dev: Vite Proxy :5173 / Prod: Nginx :80"]
+    subgraph Edge["Routing"]
+        Proxy["Dev: Vite proxy :5173<br/>Docker: Nginx :80<br/>Prod: Vercel + CORS"]
     end
 
-    subgraph API["FastAPI Application :8000"]
-        Routes["HTTP Routes (/auth, /items, /dashboard)"]
-        Auth["JWT Auth + bcrypt"]
-        Permissions["Server Permissions Engine"]
-        Services["WorkItem & Dashboard Services"]
+    subgraph API["FastAPI Backend :8000 (Render)"]
+        Routes["Routes: /auth · /items · /dashboard"]
+        Authz["permissions.py — team/role checks"]
+        Services["Services: work_items · dashboard · outbox"]
     end
 
-    subgraph Database["PostgreSQL 16"]
-        DataTables["users, teams, memberships, work_items, comments"]
-        AuditTables["activity_events, idempotency_keys"]
-        OutboxTable["outbox_jobs, processed_notifications"]
+    subgraph DB["PostgreSQL (Neon)"]
+        Core["users · teams · memberships<br/>work_items · comments"]
+        Safety["activity_events (append-only)<br/>idempotency_keys"]
+        Async["outbox_jobs · processed_notifications"]
     end
 
-    subgraph Worker["Outbox Background Worker"]
-        AsyncWorker["worker.py (retry backoff & deduplication)"]
-    end
+    Worker["worker.py — outbox processor<br/>(retry backoff + dedup)"]
 
-    UI --> Proxy --> Routes
-    Routes --> Auth --> Permissions --> Services
-    Services -->|"Atomic SQL & Single Txn"| DataTables
-    Services -->|"Same Txn Audit Log"| AuditTables
-    Services -->|"Same Txn Job Enqueue"| OutboxTable
-    AsyncWorker -->|"Poll & Process"| OutboxTable
+    UI --> Proxy --> Routes --> Authz --> Services
+    Services -->|"atomic conditional SQL"| Core
+    Services -->|"same-transaction audit"| Safety
+    Services -->|"same-transaction enqueue"| Async
+    Worker -->|"poll pending jobs"| Async
 ```
 
-**Transactional Guarantees:** Every mutating operation (creation, assignment, claim, transition) writes the item update, the activity log, and the outbox notification job **in the exact same database transaction**. Either all three succeed, or all three roll back.
+**One rule to remember when explaining this project:** every mutation — item
+update, its activity event, and its outbox job — is flushed inside a single
+database transaction and committed together. Either all three persist, or none
+do. The audit log can never disagree with the data.
 
 ---
 
 ## Tech Stack
 
-| Layer | Technology | Rationale |
-|-------|------------|-----------|
-| Backend | Python 3.12+ · FastAPI · SQLAlchemy 2.0 | High performance, typed request/response schemas via Pydantic, explicit session handling |
-| Database | PostgreSQL 16+ | ACID transactions, row-level locks, composite B-tree indexes |
-| Database Driver | psycopg 3 (`psycopg[binary]`) | Modern binary PostgreSQL client for Python |
-| Authentication | JWT (python-jose) + bcrypt | Stateless bearer tokens, salted password hashing |
-| Async Worker | Python background runner (`worker.py`) | Transactional Outbox processor with exponential backoff |
-| Frontend | React 18 · Vite · React Router v6 | Fast HMR, optimistic state reconciliation, clean modular CSS |
-| Testing | pytest · FastAPI TestClient | Comprehensive API integration and concurrency test suite |
-| Containerization | Docker Compose · Nginx | One-command setup for database, backend, worker, and frontend |
+| Layer | Choice | Why |
+|---|---|---|
+| Backend | Python · FastAPI · SQLAlchemy 2.x | Typed schemas (Pydantic), thin routes, testable service layer |
+| Database | PostgreSQL (Neon in production) | ACID transactions, row locks, unique constraints |
+| Driver | psycopg 3 (`psycopg[binary]`) | Modern binary driver, works on Render's Python image |
+| Auth | JWT (python-jose) + bcrypt | Stateless bearer tokens, salted hashing |
+| Frontend | React 18 · Vite · React Router v6 | Small, fast builds; plain fetch client (no extra deps) |
+| Background | `worker.py` transactional outbox | Reliable notifications without an external queue |
+| Tests | pytest · FastAPI TestClient | API-level tests for every critical behaviour |
+| Hosting | Render (API + worker) · Vercel (frontend) · Neon (DB) | Free-tier production deployment |
 
 ---
 
-## Prerequisites
+## Live Demo
 
-- **Python 3.12+**
-- **Node.js 18+** and npm
-- **PostgreSQL 14+** (local instance or via Docker)
+1. Open **https://opsflow-nine-steel.vercel.app**
+2. Log in with any demo account below (the login page has quick-fill buttons).
+3. Try the flows: create a work item, claim an unassigned urgent item, edit
+   with optimistic locking, move an item through the workflow, approve as a
+   Lead, and watch the activity timeline grow.
 
----
-
-## Quick Start (Docker Compose — One Command)
-
-The easiest way to run the entire stack (PostgreSQL, backend API, outbox worker, and frontend web app) is via Docker Compose:
-
-```bash
-docker compose up --build
-```
-
-- Web UI: `http://localhost`
-- API documentation (Swagger): `http://localhost:8000/docs`
-- Health check: `http://localhost:8000/health`
-
-> The credentials baked into `docker-compose.yml` (database password, JWT
-> secret) are local development placeholders only — never production secrets.
-  Real secrets belong in environment variables provided by your deployment
-  platform.
-
----
-
-## Local Development Setup (Without Docker)
-
-### 1. Database Setup
-Connect to your local PostgreSQL instance and create the application and test databases:
-
-```bash
-psql -U postgres -c "CREATE USER opsflow WITH PASSWORD 'opsflowdev';"
-psql -U postgres -c "CREATE DATABASE opsflow OWNER opsflow;"
-psql -U postgres -c "CREATE DATABASE opsflow_test OWNER opsflow;"
-```
-
-### 2. Backend API & Outbox Worker
-
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate    # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-
-# Seed the database with teams, demo accounts, and sample work items
-python seed.py
-
-# Start the FastAPI server
-uvicorn app.main:app --reload --port 8000
-```
-
-In a separate terminal, start the asynchronous outbox worker:
-
-```bash
-cd backend
-source .venv/bin/activate
-python worker.py --interval 2
-```
-
-### 3. Frontend Web Client
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open `http://localhost:5173` in your browser. The Vite dev server proxies API calls (`/auth`, `/items`, `/dashboard`) directly to port 8000.
+<!-- SCREENSHOT: login page — uncomment after adding docs/img/login.png
+![Login](docs/img/login.png)
+-->
 
 ---
 
 ## Demo Credentials
 
-The seed script creates accounts across roles and teams. All passwords are encrypted with bcrypt:
+All passwords are bcrypt-hashed at seed time; nothing is stored in plaintext.
 
-| Role | Team | Email | Password | Permissions & Notes |
-|------|------|-------|----------|---------------------|
-| Global Admin | All Teams | `admin@opsflow.demo` | `admin123` | Full superuser access across all teams |
-| Lead | Operations | `lead.ops@opsflow.demo` | `lead123` | Can approve, reassign, and transition any item in Operations |
-| Lead | Payments | `lead.pay@opsflow.demo` | `lead123` | Lead for Payments team items |
-| Lead | Customer Support | `lead.sup@opsflow.demo` | `lead123` | Lead for Support team items |
-| Member | Operations | `member.ops@opsflow.demo` | `member123` | Can create items, claim unassigned tasks, and edit own items |
-| Member | Payments | `member.pay@opsflow.demo` | `member123` | Standard team member in Payments |
-| Member | Support + Ops | `member.sup@opsflow.demo` | `member123` | Belongs to two teams simultaneously |
-| Viewer | Operations | `viewer.ops@opsflow.demo` | `viewer123` | Read-only access to Operations items |
+| Role | Team | Email | Password |
+|------|------|-------|----------|
+| Admin | All teams | `admin@opsflow.demo` | `admin123` |
+| Lead | Operations | `lead.ops@opsflow.demo` | `lead123` |
+| Lead | Payments | `lead.pay@opsflow.demo` | `lead123` |
+| Lead | Support | `lead.sup@opsflow.demo` | `lead123` |
+| Member | Operations | `member.ops@opsflow.demo` | `member123` |
+| Member | Payments | `member.pay@opsflow.demo` | `member123` |
+| Member | Support + Ops | `member.sup@opsflow.demo` | `member123` |
+| Viewer | Operations | `viewer.ops@opsflow.demo` | `viewer123` |
 
-The login screen includes quick-fill buttons for testing different role permissions.
+Role powers (enforced **on the server** for every request):
+
+- **Admin** — global superuser across all teams.
+- **Lead** — read, create, edit any team item, assign/reassign, transition, **approve**.
+- **Member** — create, claim unassigned items, edit own items, transition (not approve), comment.
+- **Viewer** — read-only within the team.
+
+<!-- SCREENSHOT: item detail with workflow buttons + activity — uncomment after adding docs/img/item-detail.png
+![Item detail](docs/img/item-detail.png)
+-->
 
 ---
 
-## API Surface (selected)
+## The Workflow (server-enforced state machine)
 
-Interactive documentation: `http://localhost:8000/docs` (Swagger UI).
+```
+Open → In Progress → Awaiting Approval → Resolved → Closed
+                       │ reject                 │ reopen
+                       └────→ In Progress ←──────┘
+```
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| POST | `/auth/login` | JWT login → `{access_token, user}` |
-| GET | `/auth/me` | Current user + team memberships |
-| GET | `/items?status=&priority=&assignee_id=&q=&page=&size=` | Server-side search, filter, pagination |
-| POST | `/items` | Create (supports optional `Idempotency-Key` header) |
-| GET | `/items/{id}` | Detail incl. comments + activity history |
-| PATCH | `/items/{id}` | Edit (sends `version` → `409` on stale writes) |
-| POST | `/items/{id}/claim` | Atomic claim (→ `409` if already taken) |
-| POST | `/items/{id}/assign` | Assign / reassign (Lead or Admin only) |
-| POST | `/items/{id}/transition` | Workflow move (→ `409` invalid, `403` unauthorized) |
-| POST | `/items/{id}/comments` | Add comment |
-| GET | `/items/{id}/activity` | Paginated append-only history |
-| GET | `/dashboard` | Stats + "needs attention" lists |
+Allowed transitions are a dictionary of `(from_status, to_status) → roles`:
+
+| Transition | Who may do it |
+|---|---|
+| `open → in_progress` | member, lead, admin |
+| `in_progress → awaiting_approval` | member, lead, admin |
+| `awaiting_approval → resolved` **(approve)** | **lead, admin only** |
+| `awaiting_approval → in_progress` (reject) | lead, admin |
+| `resolved → closed` | lead, admin |
+| `resolved → in_progress` (reopen) | lead, admin |
+
+Anything outside this map returns **409**; the right transition by the wrong
+role returns **403**. `Closed` is terminal.
+
+---
+
+## The Critical Behaviours
+
+1. **Atomic claiming** — `UPDATE work_items SET assignee_id = :uid WHERE id = :id AND assignee_id IS NULL`. A concurrent second claim updates zero rows → **409**. The database row lock, not application code, guarantees exactly one winner.
+2. **Optimistic locking** — every item carries a `version`. Updates run `WHERE id = :id AND version = :v` and bump the version; a stale edit matches zero rows → **409** with the current version, so nothing is silently overwritten.
+3. **Idempotent creates** — `POST /items` accepts an `Idempotency-Key` header. The key and the full response are stored in the same transaction as the create; a retry replays the stored response (same item id, never a duplicate). Reusing a key with a different body returns **422**.
+4. **Server-enforced authorization** — one module, `app/permissions.py`, resolves each user's role *per team* (from `memberships`) and is called as the first step of every service function. Cross-team reads and writes return **403**, even if the item id is guessed.
+5. **Workflow enforcement** — the transition map above is checked on the server; approval additionally requires Lead/Admin.
+6. **Transactional audit trail** — every status, assignment, priority and comment change inserts an append-only `activity_events` row inside the same transaction as the change. There is no update or delete path for history.
+7. **Transactional outbox** — the same transaction also inserts an `outbox_jobs` row. A worker polls pending jobs, processes each with its own commit, retries failures with exponential backoff (2s/4s/8s, max 3 attempts), then dead-letters the job. The consumer records dispatches in `processed_notifications` keyed uniquely on `job_id`, so a job delivered twice produces exactly one notification.
+
+Each of these has an automated test — see [Testing](#testing).
+
+---
 
 ## Proving the Hard Parts (copy-paste)
 
 Login and capture a token:
 
 ```bash
-curl -s -X POST localhost:8000/auth/login -H 'Content-Type: application/json' \
+curl -s -X POST https://opsflow-api-g631.onrender.com/auth/login \
+  -H 'Content-Type: application/json' \
   -d '{"email":"member.ops@opsflow.demo","password":"member123"}'
 ```
 
-Create an item (note the `Idempotency-Key`; send the exact same request twice and
-you get the same item id back, never a duplicate):
+Create an item with an idempotency key — send the exact same request twice and
+you get the same item id back, never a duplicate:
 
 ```bash
-curl -s -X POST localhost:8000/items \
+curl -s -X POST https://opsflow-api-g631.onrender.com/items \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: demo-key-1' \
   -d '{"title":"Verify idempotency","type":"incident","priority":"high","team_id":1}'
 ```
 
-Race two claims on the same unassigned item — exactly one request returns
-`200`, the other `409 Conflict`:
+Race two claims on the same unassigned item — exactly one `200`, one `409`:
 
 ```bash
-curl -s -X POST localhost:8000/items/$ID/claim -H "Authorization: Bearer $TOKEN_A" &
-curl -s -X POST localhost:8000/items/$ID/claim -H "Authorization: Bearer $TOKEN_B" &
+curl -s -X POST $API/items/$ID/claim -H "Authorization: Bearer $T1" &
+curl -s -X POST $API/items/$ID/claim -H "Authorization: Bearer $T2" &
 wait
 ```
 
-Try an invalid workflow jump (`open -> closed`) and observe the rejection:
+Try an invalid workflow jump (`open → closed`) and observe the rejection:
 
 ```bash
-curl -s -X POST localhost:8000/items/$ID/transition \
+curl -s -X POST $API/items/$ID/transition \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"target_status":"closed"}'   # → 409: transition not allowed
 ```
+
+<!-- SCREENSHOT: claim race showing one success + one 409 rollback — uncomment after adding docs/img/claim-race.gif
+![Claim race](docs/img/claim-race.gif)
+-->
+
+---
+
+## API Surface (selected)
+
+Interactive docs: **https://opsflow-api-g631.onrender.com/docs**
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/auth/login` | JWT login → `{access_token, user}` |
+| GET | `/auth/me` | Current user + team memberships |
+| GET | `/items?status=&priority=&assignee_id=&q=&page=&size=` | Server-side search, filter, pagination |
+| POST | `/items` | Create (optional `Idempotency-Key`) |
+| GET | `/items/{id}` | Detail incl. comments + activity |
+| PATCH | `/items/{id}` | Edit (sends `version` → 409 on stale) |
+| POST | `/items/{id}/claim` | Atomic claim (409 if taken) |
+| POST | `/items/{id}/assign` | Assign / reassign (Lead/Admin) |
+| POST | `/items/{id}/transition` | Workflow move (409 invalid / 403 unauthorized) |
+| POST | `/items/{id}/comments` | Add comment |
+| GET | `/items/{id}/activity` | Paginated history |
+| GET | `/dashboard` | Stats + "needs attention" lists |
+| GET | `/health` | Liveness probe |
+
+---
 
 ## Project Structure
 
@@ -226,76 +233,142 @@ curl -s -X POST localhost:8000/items/$ID/transition \
 opsflow/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py            # FastAPI app, CORS, startup
+│   │   ├── main.py            # FastAPI app, CORS, guarded bootstrap route
 │   │   ├── config.py          # Settings from environment / .env
 │   │   ├── database.py        # Engine, session, per-request transaction
 │   │   ├── models.py          # SQLAlchemy models + indexes
 │   │   ├── schemas.py         # Pydantic request/response schemas
 │   │   ├── auth.py            # JWT + bcrypt
-│   │   ├── permissions.py     # Single team/role authorization module
+│   │   ├── permissions.py     # Single authorization module (per team/role)
 │   │   ├── activity.py        # Append-only audit writer
 │   │   ├── idempotency.py     # Key store / replay
 │   │   ├── routes/            # auth, work_items, dashboard
-│   │   └── services/          # work_items, dashboard, outbox (business logic)
+│   │   └── services/          # work_items, dashboard, outbox, seed_data
 │   ├── tests/                 # 9 pytest suites (46 tests)
-│   ├── worker.py              # Outbox background worker
-│   ├── seed.py                # Teams, demo users, sample items
-│   ├── requirements.txt · Dockerfile · pytest.ini
+│   ├── worker.py              # Outbox background worker (CLI)
+│   ├── seed.py                # Idempotent seeding CLI (self-heals demo hashes)
+│   ├── Dockerfile · Dockerfile.worker · pytest.ini
 ├── frontend/
 │   └── src/                   # api client, auth context, components, pages
+├── render.yaml                # Blueprint: API web service + outbox worker
 ├── docker-compose.yml · .env.example
-└── docs/DESIGN.md              # Data model + API design notes
+└── docs/                       # DESIGN.md · img/ (screenshots)
 ```
 
 ---
 
-## Running the Automated Test Suite
+## Running Locally (no Docker)
 
-All tests run against an isolated `opsflow_test` database. Each test executes inside a database transaction that rolls back upon completion, guaranteeing complete test isolation without slow database teardowns. The full suite is **46 tests across 9 files**, and the same command runs automatically in CI on every push (badge at the top of this README):
+Prerequisites: Python 3.12+, Node 18+, PostgreSQL 14+.
 
 ```bash
+# 1. Databases (one-time, as a Postgres superuser)
+psql -U postgres -c "CREATE USER opsflow WITH PASSWORD 'opsflowdev';"
+psql -U postgres -c "CREATE DATABASE opsflow OWNER opsflow;"
+psql -U postgres -c "CREATE DATABASE opsflow_test OWNER opsflow;"
+
+# 2. Backend + seed + API
 cd backend
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python seed.py
+uvicorn app.main:app --reload --port 8000
+
+# 3. Outbox worker (separate terminal)
+cd backend && source .venv/bin/activate
+python worker.py --interval 2        # or --once for a single pass
+
+# 4. Frontend (separate terminal)
+cd frontend
+npm install && npm run dev           # http://localhost:5173
+```
+
+## Running with Docker Compose
+
+```bash
+docker compose up --build
+```
+
+Starts PostgreSQL, seeds and serves the API (+ worker), and serves the frontend
+through nginx reverse-proxying API paths. Compose values are **local
+development placeholders only** — real secrets belong in environment variables
+on your hosting platform, never in this repository.
+
+---
+
+## Testing
+
+Tests run against an isolated `opsflow_test` database; each test executes
+inside a transaction that rolls back, so tests are isolated and
+order-independent. The full suite is **46 tests across 9 files**, and CI runs
+the same command on every push (badge at the top).
+
+```bash
+cd backend && source .venv/bin/activate
 pytest -v
 ```
 
-### Test Coverage Highlights
-
-- **`test_concurrency.py`**: Runs concurrent task claims using real parallel threads against PostgreSQL. Verifies that only one thread succeeds while the other receives `HTTP 409 Conflict`.
-- **`test_optimistic_lock.py`**: Verifies that submitting an edit with a stale `version` is rejected with `HTTP 409 Conflict` and leaves row data untouched.
-- **`test_idempotency.py`**: Confirms that submitting repeated requests with the same `Idempotency-Key` returns the cached response without creating duplicate items.
-- **`test_workflow.py`**: Verifies valid state progression, rejects invalid jumps (e.g. `open -> closed`), verifies that non-lead approval attempts return `403 Forbidden`, and ensures Lead approvals succeed.
-- **`test_authz.py`**: Tests team scoping: users outside a team receive `403 Forbidden` on read, create, and transition attempts.
-- **`test_outbox.py`**: Verifies that mutating actions enqueue outbox jobs in the same transaction, that duplicate job processing yields exactly one notification (consumer idempotency), and that failed jobs retry with backoff before marking failed.
-- **`test_dashboard.py`**: Validates server-side metric aggregations and tenant scoping for the "needs attention" dashboard views.
+| Suite | What it proves |
+|---|---|
+| `test_auth.py` | Login success/failure, `/auth/me`, 401 on protected routes |
+| `test_work_items.py` | Create/list/update, pagination, filters, search |
+| `test_concurrency.py` | Two real threads claim one item — exactly one wins |
+| `test_optimistic_lock.py` | Stale-version edits rejected with 409 |
+| `test_idempotency.py` | Repeated key → one item; mismatched reuse → 422 |
+| `test_authz.py` | Cross-team read/create/transition → 403; admin override |
+| `test_workflow.py` | Valid path, invalid jumps → 409, member approval → 403 |
+| `test_outbox.py` | Same-transaction enqueue; duplicate processing → one notification; retry then dead-letter |
+| `test_dashboard.py` | Server-side stats scoped to the user's teams |
 
 ---
 
-## The Seven Critical Engineering Behaviors
+## Production Deployment (current setup)
 
-1. **Atomic Claiming**: Uses `UPDATE work_items SET assignee_id = :uid WHERE id = :id AND assignee_id IS NULL`. When two users race to claim an item, database row locks guarantee exactly one update succeeds.
-2. **Optimistic Locking**: Work items track an integer `version`. Updates execute conditionally `WHERE id = :id AND version = :version`. Conflicting concurrent edits receive `HTTP 409 Conflict` with the latest version.
-3. **Idempotency Keys**: `POST /items` accepts an `Idempotency-Key` header. Responses are persisted in the transaction; subsequent retries replay the stored response.
-4. **Server-Enforced Authorization**: Centralized in `app/permissions.py`. Every request validates team tenancy and role permissions on the server before modifying state.
-5. **Workflow State Machine**: Allowed transitions are mapped on the server. The approval step (`awaiting_approval -> resolved`) is restricted to team Leads and Admins.
-6. **Transactional Outbox & Worker**: Event jobs are written inside the transaction modifying the item. The background worker retries transient failures with exponential backoff and caps attempts at 3.
-7. **Optimistic UI Reconciliation**: The frontend optimistically reflects state changes instantly. If the server returns 409 Conflict or 403 Forbidden, the UI automatically rolls back to the prior state snapshot and displays the conflict explanation.
+| Component | Platform | URL / notes |
+|---|---|---|
+| Database | Neon | `DATABASE_URL` env var on Render only |
+| API | Render (Docker) | https://opsflow-api-g631.onrender.com |
+| Worker | Render (background worker) | `backend/Dockerfile.worker`, `python worker.py --interval 5` |
+| Frontend | Vercel | https://opsflow-nine-steel.vercel.app |
+
+**Render (API) environment variables:**
+`DATABASE_URL` (Neon, as `postgresql+psycopg://…`), `JWT_SECRET` (long random
+value), `FRONTEND_ORIGIN=https://opsflow-nine-steel.vercel.app`,
+`ACCESS_TOKEN_EXPIRE_MINUTES=480`, `ALLOW_DEMO_BOOTSTRAP=false`.
+
+**Render (worker) environment variables:** the same `DATABASE_URL` and
+`JWT_SECRET`.
+
+**Vercel environment variable:** `VITE_API_URL=https://opsflow-api-g631.onrender.com`
+(baked at build time — redeploy after changing it).
+
+**Seeding production (idempotent, never deletes data):** either run
+`python seed.py` in the Render service Shell, or temporarily set
+`ALLOW_DEMO_BOOTSTRAP=true` on Render and
+`POST https://opsflow-api-g631.onrender.com/bootstrap-demo`, then flip the
+flag back to `false`. The endpoint is 403 while the flag is off.
+
+`render.yaml` is committed as a blueprint for recreating the API and worker
+services; secrets are marked `sync:false` so they stay dashboard-only.
 
 ---
 
 ## Known Limitations
 
-- **No Public Sign-Up**: User accounts and team memberships are seeded. In an internal enterprise system, user provisioning is typically managed via directory services (LDAP/SCIM).
-- **Outbox Email Delivery**: Outbox events simulate dispatching notifications into `processed_notifications` rather than connecting to a live third-party SMTP server (SendGrid/AWS SES).
-- **Token Expiration**: Access tokens are valid for 8 hours without a refresh token rotation flow.
-- **Search Mechanism**: Work item filtering uses SQL `ILIKE` across title and description with an index on `created_at`. At 10x scale, this would be upgraded to PostgreSQL full-text search (`tsvector` + GIN index).
+- **No public sign-up** — accounts and teams are seeded; internal tools
+  typically provision users via directory services (LDAP/SCIM).
+- **Notifications simulate delivery** — the worker records dispatches in
+  `processed_notifications`; wiring a real email/Slack sender is a handler
+  change, not a schema change.
+- **Tokens expire in 8 hours** — no refresh-token rotation yet.
+- **Search uses SQL `ILIKE`** — fine at tens of thousands of rows; a
+  `tsvector` + GIN index is the documented upgrade path at 10× scale.
+- **Free-tier cold starts** — first request after idle can take ~30–60s.
 
----
+## Next Steps (with another week)
 
-## Next Steps (With Another Week)
-
-1. Implement PostgreSQL `tsvector` full-text search with query ranking.
-2. Add PostgreSQL `LISTEN / NOTIFY` to wake the outbox worker immediately on job insertion instead of polling.
-3. Introduce refresh token rotation with token revoking.
-4. Build a team-member user picker dropdown for assignment modals.
-5. Partition the `activity_events` and `outbox_jobs` tables by calendar month.
+1. PostgreSQL full-text search (`tsvector` + GIN) with ranking.
+2. `LISTEN/NOTIFY` to wake the outbox worker instantly instead of polling.
+3. Refresh-token rotation with revocation.
+4. Team-member picker dropdown for the assign modal.
+5. Monthly partitioning of `activity_events` and `outbox_jobs`.
